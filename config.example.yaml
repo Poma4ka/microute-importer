@@ -1,0 +1,14 @@
+# Config is re-read every cycle; the next run happens after `interval`.
+interval: 6h
+
+sources:
+  # Entries get comment "microute:<name>"; only such entries are managed.
+  - name: aws
+    list: fin-dc
+    url: https://cloud-ip-ranges.com/download/aws.txt
+
+  - name: manual
+    list: fin-dc
+    addresses:
+      - 203.0.113.0/24
+      - 2001:db8::/32
