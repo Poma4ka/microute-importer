@@ -16,7 +16,7 @@ import (
 
 const minInterval = time.Minute
 
-// Address families a source may be limited to.
+// Address families the service may be limited to.
 const (
 	familyAll  = "all"
 	familyIPv4 = "ipv4"
@@ -24,25 +24,28 @@ const (
 )
 
 var (
-	namePattern   = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
-	optionPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	namePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	propPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 )
 
-// reservedOptions are entry properties controlled by the service.
-var reservedOptions = map[string]bool{"address": true, "numbers": true}
+// reservedProps are entry properties controlled by the service.
+var reservedProps = map[string]bool{"address": true, "numbers": true, "family": true}
 
 type Config struct {
 	Interval time.Duration `yaml:"interval"`
-	Sources  []Source      `yaml:"sources"`
+	Family   string        `yaml:"family"`
+	Lists    []List        `yaml:"lists"`
 }
 
-type Source struct {
+// List describes one address-list source. Keys other than name, url and addresses
+// are address-list entry properties passed to RouterOS as is.
+type List struct {
 	Name      string            `yaml:"name"`
 	URL       string            `yaml:"url"`
 	Addresses []string          `yaml:"addresses"`
-	Family    string            `yaml:"family"`
-	Options   map[string]string `yaml:"options"`
+	Props     map[string]string `yaml:",inline"`
 
+	family string
 	static []netip.Prefix
 }
 
@@ -65,64 +68,64 @@ func parseConfig(data []byte) (*Config, error) {
 	if cfg.Interval < minInterval {
 		return nil, fmt.Errorf("interval must be at least %s", minInterval)
 	}
-	if len(cfg.Sources) == 0 {
-		return nil, errors.New("no sources defined")
+	switch cfg.Family {
+	case "":
+		cfg.Family = familyAll
+	case familyAll, familyIPv4, familyIPv6:
+	default:
+		return nil, fmt.Errorf("family must be %s, %s or %s", familyAll, familyIPv4, familyIPv6)
+	}
+	if len(cfg.Lists) == 0 {
+		return nil, errors.New("no lists defined")
 	}
 
-	seen := make(map[string]bool, len(cfg.Sources))
-	for i := range cfg.Sources {
-		s := &cfg.Sources[i]
-		if !namePattern.MatchString(s.Name) {
-			return nil, fmt.Errorf("source #%d: name %q must match %s", i+1, s.Name, namePattern)
+	seen := make(map[string]bool, len(cfg.Lists))
+	for i := range cfg.Lists {
+		l := &cfg.Lists[i]
+		if !namePattern.MatchString(l.Name) {
+			return nil, fmt.Errorf("list #%d: name %q must match %s", i+1, l.Name, namePattern)
 		}
-		if seen[s.Name] {
-			return nil, fmt.Errorf("source %q: duplicate name", s.Name)
+		if seen[l.Name] {
+			return nil, fmt.Errorf("list %q: duplicate name", l.Name)
 		}
-		seen[s.Name] = true
+		seen[l.Name] = true
 
-		if err := s.validate(); err != nil {
-			return nil, fmt.Errorf("source %q: %w", s.Name, err)
+		l.family = cfg.Family
+		if err := l.validate(); err != nil {
+			return nil, fmt.Errorf("list %q: %w", l.Name, err)
 		}
 	}
 	return &cfg, nil
 }
 
-func (s *Source) validate() error {
-	if s.URL == "" && len(s.Addresses) == 0 {
+func (l *List) validate() error {
+	if l.URL == "" && len(l.Addresses) == 0 {
 		return errors.New("url or addresses is required")
 	}
-	if s.Options["list"] == "" {
-		return errors.New("options.list is required")
+	if l.Props["list"] == "" {
+		return errors.New("list is required")
 	}
-	for k := range s.Options {
-		if !optionPattern.MatchString(k) || reservedOptions[k] {
-			return fmt.Errorf("option %q is not allowed", k)
+	for k := range l.Props {
+		if !propPattern.MatchString(k) || reservedProps[k] {
+			return fmt.Errorf("property %q is not allowed", k)
 		}
 	}
 
-	switch s.Family {
-	case "":
-		s.Family = familyAll
-	case familyAll, familyIPv4, familyIPv6:
-	default:
-		return fmt.Errorf("family must be %s, %s or %s", familyAll, familyIPv4, familyIPv6)
-	}
-
-	for _, a := range s.Addresses {
+	for _, a := range l.Addresses {
 		p, ok := parsePrefix(a)
 		if !ok {
 			return fmt.Errorf("invalid address %q", a)
 		}
-		if !s.allows(p) {
-			return fmt.Errorf("address %q does not match family %s", a, s.Family)
+		if !l.allows(p) {
+			return fmt.Errorf("address %q does not match family %s", a, l.family)
 		}
-		s.static = append(s.static, p)
+		l.static = append(l.static, p)
 	}
 	return nil
 }
 
-func (s Source) allows(p netip.Prefix) bool {
-	switch s.Family {
+func (l List) allows(p netip.Prefix) bool {
+	switch l.family {
 	case familyIPv4:
 		return p.Addr().Is4()
 	case familyIPv6:
@@ -132,18 +135,19 @@ func (s Source) allows(p netip.Prefix) bool {
 	}
 }
 
-func (s Source) list() string { return s.Options["list"] }
+// target is the RouterOS address-list name.
+func (l List) target() string { return l.Props["list"] }
 
-// comment is the ownership marker "microute:<name>", followed by options.comment if set.
-func (s Source) comment() string {
-	if c := s.Options["comment"]; c != "" {
-		return commentPrefix + s.Name + " " + c
+// comment is the ownership marker "microute:<name>", followed by the configured comment if set.
+func (l List) comment() string {
+	if c := l.Props["comment"]; c != "" {
+		return commentPrefix + l.Name + " " + c
 	}
-	return commentPrefix + s.Name
+	return commentPrefix + l.Name
 }
 
-// props returns the options applied to entries besides list and comment, sorted by key.
-func (s Source) props() []string {
-	keys := slices.Sorted(maps.Keys(s.Options))
+// extraProps returns the entry properties besides list and comment, sorted by key.
+func (l List) extraProps() []string {
+	keys := slices.Sorted(maps.Keys(l.Props))
 	return slices.DeleteFunc(keys, func(k string) bool { return k == "list" || k == "comment" })
 }

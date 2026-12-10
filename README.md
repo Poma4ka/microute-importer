@@ -5,10 +5,10 @@ microute-importer is a headless service for MikroTik RouterOS 7 that keeps firew
 It runs as a RouterOS container, reads a YAML config from local storage on every cycle, downloads the configured lists, validates and aggregates the prefixes, and applies only the difference to `/ip firewall address-list` and `/ipv6 firewall address-list` through the RouterOS API.
 
 - Entries are managed incrementally: unchanged entries are never removed, so there is no window with an empty list.
-- If a source is unavailable or returns an empty list, its existing entries are kept.
+- If a list cannot be downloaded or has no usable prefixes, its existing entries are kept and a warning is logged.
 - IPv4 and IPv6 prefixes are routed to the matching address-list menu automatically.
 - Duplicates and nested prefixes are removed, adjacent prefixes are merged.
-- Entry properties (`list`, `comment`, `timeout`, ...) are set per source; only entries created by the service are touched.
+- Entry properties (`list`, `comment`, `timeout`, ...) are set per list; only entries created by the service are touched.
 - The config and the interval are re-read every cycle, no restart is needed after editing.
 
 ## Installation
@@ -77,48 +77,58 @@ Service output is written to the RouterOS log (`/log print where topics~"contain
 
 ```yaml
 interval: 6h
+family: all
 
-sources:
+lists:
   - name: aws
     url: https://cloud-ip-ranges.com/download/aws.txt
-    family: ipv4
-    options:
-      list: fin-dc
-      comment: AWS ranges
+    list: fin-dc
+    comment: AWS ranges
 
   - name: manual
     addresses:
       - 203.0.113.0/24
       - 2001:db8::/32
-    options:
-      list: fin-dc
-      timeout: 1d
+    list: fin-dc
+    timeout: 1d
 ```
 
-| Field                 | Description |
-|-----------------------|-------------|
-| `interval`            | Delay before the next cycle, Go duration format (`30m`, `6h`). Minimum `1m`. |
-| `sources[].name`      | Unique source name (`A-Z a-z 0-9 _ . -`). Identifies the entries owned by the source. |
-| `sources[].url`       | Plain-text list, one IP or CIDR per line. |
-| `sources[].addresses` | Static IPs or CIDRs. Can be combined with `url`. |
-| `sources[].family`    | `all` (default), `ipv4` or `ipv6`. Prefixes of other families are skipped. |
-| `sources[].options`   | Address-list entry properties passed to RouterOS as is. `list` is required, `address` is set by the service. |
+| Field               | Description |
+|---------------------|-------------|
+| `interval`          | Delay before the next cycle, Go duration format (`30m`, `6h`). Minimum `1m`. |
+| `family`            | `all` (default), `ipv4` or `ipv6`. Prefixes of other families are skipped and their entries removed. |
+| `lists[].name`      | Unique name (`A-Z a-z 0-9 _ . -`). Identifies the entries owned by the list. |
+| `lists[].url`       | Plain-text list, one IP or CIDR per line. |
+| `lists[].addresses` | Static IPs or CIDRs. Can be combined with `url`. |
+| `lists[].<property>` | Any other key is an address-list entry property passed to RouterOS as is: `list` (required), `comment`, `timeout`, `disabled`, ... `address` is set by the service. |
 
-Every source needs `url`, `addresses` or both.
+Every list needs `url`, `addresses` or both.
 
-Lists are parsed line by line: the first token of a line (separated by whitespace or `,`) is taken as an IP or CIDR, text after `#` or `;` is a comment, and lines that do not parse are skipped. CRLF line endings and a UTF-8 BOM are supported. A downloaded list without usable prefixes is treated as a failed source.
+Lists are parsed line by line: the first token of a line (separated by whitespace or `,`) is taken as an IP or CIDR, text after `#` or `;` is a comment, and lines that do not parse are skipped. CRLF line endings and a UTF-8 BOM are supported. A downloaded list without usable prefixes is treated as failed.
 
-### Options
+### Entry properties
 
-Any property of `/ip firewall address-list add` can be set, for example `list`, `comment`, `timeout`, `disabled`. Values are validated by RouterOS; rejected entries are reported in the log.
+Property values are validated by RouterOS; rejected entries are reported in the log.
 
-Entries are marked with the comment `microute:<name>`; `options.comment` is appended to it, e.g. `microute:aws AWS ranges`. Only marked entries are managed, manually added entries are left as is.
+Entries are marked with the comment `microute:<name>`; the `comment` property is appended to it, e.g. `microute:aws AWS ranges`. Only marked entries are managed, manually added entries are left as is.
 
-When options change, existing entries are updated in place. Entries with `timeout` have their timeout renewed on every cycle, so `timeout` should be longer than `interval`. Removing `timeout` turns the entries back into static ones.
+When properties change, existing entries are updated in place. Entries with `timeout` have their timeout renewed on every cycle, so `timeout` should be longer than `interval`. Removing `timeout` turns the entries back into static ones.
 
 ### Behavior
 
-- Removing a source from the config removes its entries on the next cycle.
+- Overlapping prefixes are allowed. Within one list nested prefixes are dropped; across lists only identical prefixes in the same address-list are deduplicated, and such a prefix is assigned to the first list in the config.
+- Removing a list from the config removes its entries on the next cycle.
 - If the config becomes invalid, the service logs the error and keeps using the last valid one.
-- When the same prefix belongs to several sources in one list, it is assigned to the first source in the config.
-- If a source or the router API is unavailable, the next cycle starts after 1 minute, and the delay doubles on each failure up to `interval`.
+- If a list or the router API is unavailable, the next cycle starts after 1 minute, and the delay doubles on each failure up to `interval`.
+
+### Logs
+
+Every cycle logs the status of each list, then lists removed from the config, then a summary:
+
+```
+level=INFO msg="list synced" name=aws list=fin-dc prefixes=3 added=2 updated=0 removed=1 unchanged=0
+level=INFO msg="list synced" name=other list=fin-dc prefixes=3 added=2 updated=0 removed=0 unchanged=0 duplicates=1
+level=WARN msg="list skipped, existing entries kept" name=broken list=proxy-b kept=3 err="unexpected status 500"
+level=INFO msg="list removed from config, entries deleted" name=old removed=2
+level=WARN msg="sync finished" lists=3 failed=1 added=4 updated=0 removed=3 unchanged=3 duplicates=1 rejected=0 duration=130ms
+```

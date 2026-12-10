@@ -50,17 +50,17 @@ func TestCollect(t *testing.T) {
 	defer srv.Close()
 
 	cases := []struct {
-		src  Source
+		list List
 		want string
 	}{
-		{Source{URL: srv.URL + "/mixed.txt", Family: familyAll}, "[3.0.0.0/23 2600::/40]"},
-		{Source{URL: srv.URL + "/mixed.txt", Family: familyIPv4}, "[3.0.0.0/23]"},
-		{Source{URL: srv.URL + "/mixed.txt", Family: familyIPv6, static: prefixes(t, "2001:db8::/32")}, "[2001:db8::/32 2600::/40]"},
-		{Source{URL: srv.URL + "/v4only.txt", Family: familyIPv6}, "error"},
-		{Source{URL: srv.URL + "/v4only.txt", Family: familyIPv6, static: prefixes(t, "2001:db8::/32")}, "error"},
+		{List{URL: srv.URL + "/mixed.txt", family: familyAll}, "[3.0.0.0/23 2600::/40]"},
+		{List{URL: srv.URL + "/mixed.txt", family: familyIPv4}, "[3.0.0.0/23]"},
+		{List{URL: srv.URL + "/mixed.txt", family: familyIPv6, static: prefixes(t, "2001:db8::/32")}, "[2001:db8::/32 2600::/40]"},
+		{List{URL: srv.URL + "/v4only.txt", family: familyIPv6}, "error"},
+		{List{URL: srv.URL + "/v4only.txt", family: familyIPv6, static: prefixes(t, "2001:db8::/32")}, "error"},
 	}
 	for i, c := range cases {
-		got, err := collect(context.Background(), c.src)
+		got, err := collect(context.Background(), c.list)
 		res := fmt.Sprint(got)
 		if err != nil {
 			res = "error"

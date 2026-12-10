@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/netip"
 	"sort"
@@ -15,43 +14,38 @@ import (
 
 var httpClient = &http.Client{Timeout: 60 * time.Second}
 
-// SourceResult holds the prefixes of one source; Err means the source must be left untouched.
-type SourceResult struct {
-	Source   Source
+// ListResult holds the prefixes of one list; Err means its entries must be left untouched.
+type ListResult struct {
+	List     List
 	Prefixes []netip.Prefix
 	Err      error
 }
 
-func fetchSources(ctx context.Context, sources []Source) []SourceResult {
-	results := make([]SourceResult, 0, len(sources))
-	for _, s := range sources {
-		r := SourceResult{Source: s}
-		r.Prefixes, r.Err = collect(ctx, s)
-		if r.Err != nil {
-			slog.Warn("source skipped, existing entries kept", "source", s.Name, "err", r.Err)
-		} else {
-			slog.Info("source fetched", "source", s.Name, "prefixes", len(r.Prefixes))
-		}
+func fetchLists(ctx context.Context, lists []List) []ListResult {
+	results := make([]ListResult, 0, len(lists))
+	for _, l := range lists {
+		r := ListResult{List: l}
+		r.Prefixes, r.Err = collect(ctx, l)
 		results = append(results, r)
 	}
 	return results
 }
 
-func collect(ctx context.Context, s Source) ([]netip.Prefix, error) {
-	prefixes := append([]netip.Prefix(nil), s.static...)
-	if s.URL != "" {
-		fetched, err := download(ctx, s.URL)
+func collect(ctx context.Context, l List) ([]netip.Prefix, error) {
+	prefixes := append([]netip.Prefix(nil), l.static...)
+	if l.URL != "" {
+		fetched, err := download(ctx, l.URL)
 		if err != nil {
 			return nil, err
 		}
 		n := len(prefixes)
 		for _, p := range fetched {
-			if s.allows(p) {
+			if l.allows(p) {
 				prefixes = append(prefixes, p)
 			}
 		}
 		if len(prefixes) == n {
-			return nil, fmt.Errorf("downloaded list has no %s prefixes", s.Family)
+			return nil, fmt.Errorf("downloaded list has no %s prefixes", l.family)
 		}
 	}
 	return aggregate(prefixes), nil

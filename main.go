@@ -72,22 +72,21 @@ func nextWait(ok bool, backoff, interval time.Duration) (wait, nextBackoff time.
 	return min(backoff, interval), min(backoff*2, interval)
 }
 
-// runCycle reports complete=false when at least one source could not be fetched.
+// runCycle reports complete=false when at least one list could not be fetched.
 func runCycle(ctx context.Context, router RouterConfig, cfg *Config) (complete bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, cycleTimeout)
 	defer cancel()
 
-	results := fetchSources(ctx, cfg.Sources)
+	start := time.Now()
+	results := fetchLists(ctx, cfg.Lists)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	complete = true
-	for _, r := range results {
-		if r.Err != nil {
-			complete = false
-		}
+	stats, err := syncRouter(ctx, router, results)
+	if err != nil {
+		return false, err
 	}
-	return complete, syncRouter(ctx, router, results)
+	return report(results, stats, time.Since(start)), nil
 }
 
 func routerFromEnv() (RouterConfig, error) {

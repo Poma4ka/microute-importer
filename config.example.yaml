@@ -1,18 +1,17 @@
 # Config is re-read every cycle; the next run happens after `interval`.
 interval: 6h
+family: all # all (default), ipv4 or ipv6
 
-sources:
+lists:
   - name: aws
     url: https://cloud-ip-ranges.com/download/aws.txt
-    family: ipv4 # all (default), ipv4 or ipv6
-    options: # address-list entry properties, `list` is required
-      list: fin-dc
-      comment: AWS ranges
+    # Other keys are address-list entry properties, `list` is required.
+    list: fin-dc
+    comment: AWS ranges
 
   - name: manual
     addresses:
       - 203.0.113.0/24
       - 2001:db8::/32
-    options:
-      list: fin-dc
-      timeout: 1d # renewed every cycle, keep it longer than `interval`
+    list: fin-dc
+    timeout: 1d # renewed every cycle, keep it longer than `interval`

@@ -49,57 +49,63 @@ type routerEntry struct {
 	Props   map[string]string
 }
 
-type addOp struct {
-	Prefix netip.Prefix
-	Source Source
+type removeOp struct {
+	ID    string
+	Owner string
 }
 
 type updateOp struct {
-	Source Source
-	IDs    []string
+	List List
+	IDs  []string
+}
+
+type addOp struct {
+	Prefix netip.Prefix
+	List   List
 }
 
 type plan struct {
-	Remove    []string
-	Update    []updateOp
-	Add       []addOp
-	Unchanged int
+	Remove     []removeOp
+	Update     []updateOp
+	Add        []addOp
+	Unchanged  map[string]int // by list name
+	Duplicates map[string]int // prefixes already claimed by an earlier list, by list name
 }
 
-// stats counts the outcome of applying a plan; Rejected are entries refused by RouterOS.
-type stats struct {
-	Removed, Updated, Added, Rejected int
-	FirstReject                       error
+// Stats is the outcome for one list; Rejected counts commands refused by RouterOS.
+type Stats struct {
+	Added, Updated, Removed, Unchanged, Duplicates, Rejected int
+	FirstReject                                              error
 }
 
-func syncRouter(ctx context.Context, rc RouterConfig, results []SourceResult) error {
+func (s *Stats) reject(err error) {
+	s.Rejected++
+	if s.FirstReject == nil {
+		s.FirstReject = err
+	}
+}
+
+// syncRouter applies the results to both address-list menus and returns stats by list name,
+// including lists that are no longer configured but still own entries.
+func syncRouter(ctx context.Context, rc RouterConfig, results []ListResult) (map[string]*Stats, error) {
 	c, err := dial(ctx, rc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer c.Close()
 
-	propKeys := optionKeys(results)
+	stats := make(map[string]*Stats)
+	propKeys := propKeys(results)
 	for _, f := range families {
 		current, err := listOwned(c, f.menu, propKeys)
 		if err != nil {
-			return fmt.Errorf("%s: read entries: %w", f.name, err)
+			return nil, fmt.Errorf("%s: read entries: %w", f.name, err)
 		}
-
-		p := buildPlan(current, results, f.is6)
-		st, err := apply(c, f.menu, p)
-		if err != nil {
-			return fmt.Errorf("%s: %w", f.name, err)
-		}
-
-		attrs := []any{"family", f.name, "removed", st.Removed, "updated", st.Updated, "added", st.Added, "unchanged", p.Unchanged}
-		if st.Rejected > 0 {
-			slog.Warn("address-list synced with rejected entries", append(attrs, "rejected", st.Rejected, "first_error", st.FirstReject)...)
-		} else {
-			slog.Info("address-list synced", attrs...)
+		if err := apply(c, f.menu, buildPlan(current, results, f.is6), stats); err != nil {
+			return nil, fmt.Errorf("%s: %w", f.name, err)
 		}
 	}
-	return nil
+	return stats, nil
 }
 
 // dial connects to the RouterOS API; cancelling ctx aborts any blocked call on the connection.
@@ -124,11 +130,11 @@ func dial(ctx context.Context, rc RouterConfig) (*routeros.Client, error) {
 	return c, nil
 }
 
-// optionKeys returns the extra option keys used by any source, to be read back from the router.
-func optionKeys(results []SourceResult) []string {
+// propKeys returns the extra property keys used by any list, to be read back from the router.
+func propKeys(results []ListResult) []string {
 	var keys []string
 	for _, r := range results {
-		keys = append(keys, r.Source.props()...)
+		keys = append(keys, r.List.extraProps()...)
 	}
 	slices.Sort(keys)
 	return slices.Compact(keys)
@@ -164,24 +170,24 @@ func listOwned(c *routeros.Client, menu string, propKeys []string) (map[listPref
 	return current, nil
 }
 
-// ownerOf extracts the source name from an owned entry comment.
+// ownerOf extracts the list name from an owned entry comment.
 func ownerOf(comment string) string {
 	name, _, _ := strings.Cut(strings.TrimPrefix(comment, commentPrefix), " ")
 	return name
 }
 
-// buildPlan diffs owned router entries against fetched sources of one address family.
-// Entries of failed sources are kept as is; a list+prefix claimed by several sources goes to the first one.
-func buildPlan(current map[listPrefix]routerEntry, results []SourceResult, is6 bool) plan {
+// buildPlan diffs owned router entries against fetched lists of one address family.
+// Entries of failed lists are kept as is; a list+prefix claimed by several lists goes to the first one.
+func buildPlan(current map[listPrefix]routerEntry, results []ListResult, is6 bool) plan {
 	keep := make(map[string]bool)
 	for _, r := range results {
 		if r.Err != nil {
-			keep[r.Source.Name] = true
+			keep[r.List.Name] = true
 		}
 	}
 
 	claimed := make(map[listPrefix]bool)
-	var p plan
+	p := plan{Unchanged: make(map[string]int), Duplicates: make(map[string]int)}
 	for _, r := range results {
 		if r.Err != nil {
 			continue
@@ -191,29 +197,30 @@ func buildPlan(current map[listPrefix]routerEntry, results []SourceResult, is6 b
 			if pfx.Addr().Is6() != is6 {
 				continue
 			}
-			lp := listPrefix{List: r.Source.list(), Prefix: pfx}
+			lp := listPrefix{List: r.List.target(), Prefix: pfx}
 			if claimed[lp] {
+				p.Duplicates[r.List.Name]++
 				continue
 			}
 			claimed[lp] = true
 
 			cur, ok := current[lp]
-			switch {
+			switch owner := ownerOf(cur.Comment); {
 			case !ok:
-				p.Add = append(p.Add, addOp{Prefix: pfx, Source: r.Source})
-			case keep[ownerOf(cur.Comment)]:
-				p.Unchanged++
-			case needsRecreate(cur, r.Source):
-				p.Remove = append(p.Remove, cur.ID)
-				p.Add = append(p.Add, addOp{Prefix: pfx, Source: r.Source})
-			case !needsUpdate(cur, r.Source):
-				p.Unchanged++
+				p.Add = append(p.Add, addOp{Prefix: pfx, List: r.List})
+			case keep[owner]:
+				p.Unchanged[owner]++
+			case needsRecreate(cur, r.List):
+				p.Remove = append(p.Remove, removeOp{ID: cur.ID, Owner: owner})
+				p.Add = append(p.Add, addOp{Prefix: pfx, List: r.List})
+			case !needsUpdate(cur, r.List):
+				p.Unchanged[owner]++
 			default:
 				ids = append(ids, cur.ID)
 			}
 		}
 		if len(ids) > 0 {
-			p.Update = append(p.Update, updateOp{Source: r.Source, IDs: ids})
+			p.Update = append(p.Update, updateOp{List: r.List, IDs: ids})
 		}
 	}
 
@@ -221,35 +228,35 @@ func buildPlan(current map[listPrefix]routerEntry, results []SourceResult, is6 b
 		if claimed[lp] {
 			continue
 		}
-		if keep[ownerOf(cur.Comment)] {
-			p.Unchanged++
+		if owner := ownerOf(cur.Comment); keep[owner] {
+			p.Unchanged[owner]++
 		} else {
-			p.Remove = append(p.Remove, cur.ID)
+			p.Remove = append(p.Remove, removeOp{ID: cur.ID, Owner: owner})
 		}
 	}
-	slices.Sort(p.Remove)
+	slices.SortFunc(p.Remove, func(a, b removeOp) int { return strings.Compare(a.ID, b.ID) })
 	return p
 }
 
 // needsRecreate reports a dynamic entry that must become static: RouterOS cannot do that with set.
-func needsRecreate(cur routerEntry, s Source) bool {
-	return cur.Dynamic && s.Options["timeout"] == "" && normalize(s.Options["dynamic"]) != "true"
+func needsRecreate(cur routerEntry, l List) bool {
+	return cur.Dynamic && l.Props["timeout"] == "" && normalize(l.Props["dynamic"]) != "true"
 }
 
-func needsUpdate(cur routerEntry, s Source) bool {
-	if cur.Comment != s.comment() {
+func needsUpdate(cur routerEntry, l List) bool {
+	if cur.Comment != l.comment() {
 		return true
 	}
-	for _, k := range s.props() {
+	for _, k := range l.extraProps() {
 		// RouterOS reports the remaining time, and the timeout must be refreshed anyway.
-		if k == "timeout" || normalize(cur.Props[k]) != normalize(s.Options[k]) {
+		if k == "timeout" || normalize(cur.Props[k]) != normalize(l.Props[k]) {
 			return true
 		}
 	}
 	return false
 }
 
-// normalize maps option values to the form RouterOS API returns them in.
+// normalize maps property values to the form RouterOS API returns them in.
 func normalize(v string) string {
 	switch v = strings.ToLower(v); v {
 	case "yes":
@@ -260,35 +267,49 @@ func normalize(v string) string {
 	return v
 }
 
-// apply runs removals, updates and additions; rejected commands are counted, connection errors abort.
-func apply(c *routeros.Client, menu string, p plan) (stats, error) {
-	var st stats
-	reject := func(err error, what string) error {
+// apply runs removals, updates and additions and accumulates stats by list name.
+// Commands refused by RouterOS are counted as rejected; connection errors abort.
+func apply(c *routeros.Client, menu string, p plan, stats map[string]*Stats) error {
+	get := func(name string) *Stats {
+		if stats[name] == nil {
+			stats[name] = &Stats{}
+		}
+		return stats[name]
+	}
+	isDeviceErr := func(err error) bool {
 		var devErr *routeros.DeviceError
-		if !errors.As(err, &devErr) {
-			return err
-		}
-		st.Rejected++
-		if st.FirstReject == nil {
-			st.FirstReject = fmt.Errorf("%s: %w", what, err)
-		}
-		return nil
+		return errors.As(err, &devErr)
+	}
+
+	for name, n := range p.Unchanged {
+		get(name).Unchanged += n
+	}
+	for name, n := range p.Duplicates {
+		get(name).Duplicates += n
 	}
 
 	for batch := range slices.Chunk(p.Remove, batchSize) {
-		if _, err := c.Run(menu+"/remove", "=.id="+strings.Join(batch, ",")); err != nil {
-			return st, fmt.Errorf("remove entries: %w", err)
+		ids := make([]string, len(batch))
+		for i, r := range batch {
+			ids[i] = r.ID
 		}
-		st.Removed += len(batch)
+		if _, err := c.Run(menu+"/remove", "=.id="+strings.Join(ids, ",")); err != nil {
+			return fmt.Errorf("remove entries: %w", err)
+		}
+		for _, r := range batch {
+			get(r.Owner).Removed++
+		}
 	}
 
 	for _, u := range p.Update {
+		st := get(u.List.Name)
 		for batch := range slices.Chunk(u.IDs, batchSize) {
-			args := append([]string{menu + "/set", "=.id=" + strings.Join(batch, ","), "=comment=" + u.Source.comment()}, propArgs(u.Source)...)
+			args := append([]string{menu + "/set", "=.id=" + strings.Join(batch, ","), "=comment=" + u.List.comment()}, propArgs(u.List)...)
 			if _, err := c.RunArgs(args); err != nil {
-				if err := reject(err, "update "+u.Source.Name); err != nil {
-					return st, fmt.Errorf("update entries: %w", err)
+				if !isDeviceErr(err) {
+					return fmt.Errorf("update entries: %w", err)
 				}
+				st.reject(fmt.Errorf("update: %w", err))
 				continue
 			}
 			st.Updated += len(batch)
@@ -296,28 +317,30 @@ func apply(c *routeros.Client, menu string, p plan) (stats, error) {
 	}
 
 	for _, a := range p.Add {
+		st := get(a.List.Name)
 		args := append([]string{
 			menu + "/add",
-			"=list=" + a.Source.list(),
+			"=list=" + a.List.target(),
 			"=address=" + formatAddress(a.Prefix),
-			"=comment=" + a.Source.comment(),
-		}, propArgs(a.Source)...)
+			"=comment=" + a.List.comment(),
+		}, propArgs(a.List)...)
 		if _, err := c.RunArgs(args); err != nil {
-			if err := reject(err, a.Prefix.String()); err != nil {
-				return st, fmt.Errorf("add entries: %w", err)
+			if !isDeviceErr(err) {
+				return fmt.Errorf("add entries: %w", err)
 			}
+			st.reject(fmt.Errorf("%s: %w", a.Prefix, err))
 			continue
 		}
 		st.Added++
 	}
-	return st, nil
+	return nil
 }
 
-func propArgs(s Source) []string {
-	keys := s.props()
+func propArgs(l List) []string {
+	keys := l.extraProps()
 	args := make([]string, 0, len(keys))
 	for _, k := range keys {
-		args = append(args, "="+k+"="+s.Options[k])
+		args = append(args, "="+k+"="+l.Props[k])
 	}
 	return args
 }
