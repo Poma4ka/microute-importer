@@ -2,13 +2,17 @@
 interval: 6h
 
 sources:
-  # Entries get comment "microute:<name>"; only such entries are managed.
   - name: aws
-    list: fin-dc
     url: https://cloud-ip-ranges.com/download/aws.txt
+    family: ipv4 # all (default), ipv4 or ipv6
+    options: # address-list entry properties, `list` is required
+      list: fin-dc
+      comment: AWS ranges
 
   - name: manual
-    list: fin-dc
     addresses:
       - 203.0.113.0/24
       - 2001:db8::/32
+    options:
+      list: fin-dc
+      timeout: 1d # renewed every cycle, keep it longer than `interval`

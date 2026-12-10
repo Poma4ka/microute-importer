@@ -8,12 +8,12 @@ It runs as a RouterOS container, reads a YAML config from local storage on every
 - If a source is unavailable or returns an empty list, its existing entries are kept.
 - IPv4 and IPv6 prefixes are routed to the matching address-list menu automatically.
 - Duplicates and nested prefixes are removed, adjacent prefixes are merged.
-- Only entries with the comment `microute:<source name>` are touched; manually added entries are left as is.
+- Entry properties (`list`, `comment`, `timeout`, ...) are set per source; only entries created by the service are touched.
 - The config and the interval are re-read every cycle, no restart is needed after editing.
 
 ## Installation
 
-Requirements: RouterOS 7 on ARM64 or x86 with the `container` package installed and external storage (USB disk). The commands below assume the disk is `usb1`; check yours with `/disk print`.
+Requirements: RouterOS 7 on x86, ARM64 or ARM (v7) with the `container` package installed and external storage (USB disk). The commands below assume the disk is `usb1`; check yours with `/disk print`.
 
 Enable container mode (requires confirmation by pressing the reset button or a power cycle):
 
@@ -60,7 +60,7 @@ Put the config to `usb1/microute/config.yaml` (see [config.example.yaml](config.
 /container/start [find where interface=veth-microute]
 ```
 
-Images are published to `ghcr.io/poma4ka/microute-importer` on every `v*` tag (`X.Y.Z`, `X.Y`, `latest`). If the package is private, set `username` and `password` (a token with `read:packages`) in `/container/config`.
+Images for `linux/amd64`, `linux/arm64` and `linux/arm/v7` are published to `ghcr.io/poma4ka/microute-importer` on every `v*` tag (`X.Y.Z`, `X.Y`, `latest`). If the package is private, set `username` and `password` (a token with `read:packages`) in `/container/config`.
 
 Service output is written to the RouterOS log (`/log print where topics~"container"`).
 
@@ -80,26 +80,45 @@ interval: 6h
 
 sources:
   - name: aws
-    list: fin-dc
     url: https://cloud-ip-ranges.com/download/aws.txt
+    family: ipv4
+    options:
+      list: fin-dc
+      comment: AWS ranges
 
   - name: manual
-    list: fin-dc
     addresses:
       - 203.0.113.0/24
       - 2001:db8::/32
+    options:
+      list: fin-dc
+      timeout: 1d
 ```
 
 | Field                 | Description |
 |-----------------------|-------------|
 | `interval`            | Delay before the next cycle, Go duration format (`30m`, `6h`). Minimum `1m`. |
-| `sources[].name`      | Unique source name (`A-Z a-z 0-9 _ . -`). Used in the entry comment. |
-| `sources[].list`      | Target address-list name. |
-| `sources[].url`       | Plain-text list, one IP or CIDR per line. Text after the first token, `#` and `;` comments are ignored. |
+| `sources[].name`      | Unique source name (`A-Z a-z 0-9 _ . -`). Identifies the entries owned by the source. |
+| `sources[].url`       | Plain-text list, one IP or CIDR per line. |
 | `sources[].addresses` | Static IPs or CIDRs. Can be combined with `url`. |
+| `sources[].family`    | `all` (default), `ipv4` or `ipv6`. Prefixes of other families are skipped. |
+| `sources[].options`   | Address-list entry properties passed to RouterOS as is. `list` is required, `address` is set by the service. |
 
-Every source needs `url`, `addresses` or both. Removing a source from the config removes its entries on the next cycle. If the config becomes invalid, the service logs the error and keeps using the last valid one.
+Every source needs `url`, `addresses` or both.
 
-When the same prefix belongs to several sources in one list, it is assigned to the first source in the config.
+Lists are parsed line by line: the first token of a line (separated by whitespace or `,`) is taken as an IP or CIDR, text after `#` or `;` is a comment, and lines that do not parse are skipped. CRLF line endings and a UTF-8 BOM are supported. A downloaded list without usable prefixes is treated as a failed source.
 
-If a source or the router API is unavailable, the next cycle starts after 1 minute, and the delay doubles on each failure up to `interval`.
+### Options
+
+Any property of `/ip firewall address-list add` can be set, for example `list`, `comment`, `timeout`, `disabled`. Values are validated by RouterOS; rejected entries are reported in the log.
+
+Entries are marked with the comment `microute:<name>`; `options.comment` is appended to it, e.g. `microute:aws AWS ranges`. Only marked entries are managed, manually added entries are left as is.
+
+When options change, existing entries are updated in place. Entries with `timeout` have their timeout renewed on every cycle, so `timeout` should be longer than `interval`. Removing `timeout` turns the entries back into static ones.
+
+### Behavior
+
+- Removing a source from the config removes its entries on the next cycle.
+- If the config becomes invalid, the service logs the error and keeps using the last valid one.
+- When the same prefix belongs to several sources in one list, it is assigned to the first source in the config.
+- If a source or the router API is unavailable, the next cycle starts after 1 minute, and the delay doubles on each failure up to `interval`.

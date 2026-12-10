@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -14,7 +16,20 @@ import (
 
 const minInterval = time.Minute
 
-var namePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+// Address families a source may be limited to.
+const (
+	familyAll  = "all"
+	familyIPv4 = "ipv4"
+	familyIPv6 = "ipv6"
+)
+
+var (
+	namePattern   = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	optionPattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+)
+
+// reservedOptions are entry properties controlled by the service.
+var reservedOptions = map[string]bool{"address": true, "numbers": true}
 
 type Config struct {
 	Interval time.Duration `yaml:"interval"`
@@ -22,10 +37,11 @@ type Config struct {
 }
 
 type Source struct {
-	Name      string   `yaml:"name"`
-	List      string   `yaml:"list"`
-	URL       string   `yaml:"url"`
-	Addresses []string `yaml:"addresses"`
+	Name      string            `yaml:"name"`
+	URL       string            `yaml:"url"`
+	Addresses []string          `yaml:"addresses"`
+	Family    string            `yaml:"family"`
+	Options   map[string]string `yaml:"options"`
 
 	static []netip.Prefix
 }
@@ -64,21 +80,70 @@ func parseConfig(data []byte) (*Config, error) {
 		}
 		seen[s.Name] = true
 
-		if s.List == "" {
-			return nil, fmt.Errorf("source %q: list is required", s.Name)
-		}
-		if s.URL == "" && len(s.Addresses) == 0 {
-			return nil, fmt.Errorf("source %q: url or addresses is required", s.Name)
-		}
-		for _, a := range s.Addresses {
-			p, ok := parsePrefix(a)
-			if !ok {
-				return nil, fmt.Errorf("source %q: invalid address %q", s.Name, a)
-			}
-			s.static = append(s.static, p)
+		if err := s.validate(); err != nil {
+			return nil, fmt.Errorf("source %q: %w", s.Name, err)
 		}
 	}
 	return &cfg, nil
 }
 
-func (s Source) comment() string { return commentPrefix + s.Name }
+func (s *Source) validate() error {
+	if s.URL == "" && len(s.Addresses) == 0 {
+		return errors.New("url or addresses is required")
+	}
+	if s.Options["list"] == "" {
+		return errors.New("options.list is required")
+	}
+	for k := range s.Options {
+		if !optionPattern.MatchString(k) || reservedOptions[k] {
+			return fmt.Errorf("option %q is not allowed", k)
+		}
+	}
+
+	switch s.Family {
+	case "":
+		s.Family = familyAll
+	case familyAll, familyIPv4, familyIPv6:
+	default:
+		return fmt.Errorf("family must be %s, %s or %s", familyAll, familyIPv4, familyIPv6)
+	}
+
+	for _, a := range s.Addresses {
+		p, ok := parsePrefix(a)
+		if !ok {
+			return fmt.Errorf("invalid address %q", a)
+		}
+		if !s.allows(p) {
+			return fmt.Errorf("address %q does not match family %s", a, s.Family)
+		}
+		s.static = append(s.static, p)
+	}
+	return nil
+}
+
+func (s Source) allows(p netip.Prefix) bool {
+	switch s.Family {
+	case familyIPv4:
+		return p.Addr().Is4()
+	case familyIPv6:
+		return p.Addr().Is6()
+	default:
+		return true
+	}
+}
+
+func (s Source) list() string { return s.Options["list"] }
+
+// comment is the ownership marker "microute:<name>", followed by options.comment if set.
+func (s Source) comment() string {
+	if c := s.Options["comment"]; c != "" {
+		return commentPrefix + s.Name + " " + c
+	}
+	return commentPrefix + s.Name
+}
+
+// props returns the options applied to entries besides list and comment, sorted by key.
+func (s Source) props() []string {
+	keys := slices.Sorted(maps.Keys(s.Options))
+	return slices.DeleteFunc(keys, func(k string) bool { return k == "list" || k == "comment" })
+}

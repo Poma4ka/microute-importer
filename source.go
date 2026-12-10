@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var httpClient = &http.Client{Timeout: 60 * time.Second}
@@ -44,10 +44,15 @@ func collect(ctx context.Context, s Source) ([]netip.Prefix, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(fetched) == 0 {
-			return nil, errors.New("downloaded list is empty")
+		n := len(prefixes)
+		for _, p := range fetched {
+			if s.allows(p) {
+				prefixes = append(prefixes, p)
+			}
 		}
-		prefixes = append(prefixes, fetched...)
+		if len(prefixes) == n {
+			return nil, fmt.Errorf("downloaded list has no %s prefixes", s.Family)
+		}
 	}
 	return aggregate(prefixes), nil
 }
@@ -81,12 +86,14 @@ func download(ctx context.Context, url string) ([]netip.Prefix, error) {
 }
 
 // parseLine takes the first token of a line ("1.2.3.0/24 # aws", "1.2.3.4,foo") as an IP or CIDR.
+// CRLF line endings and a UTF-8 BOM are tolerated; anything else unparsable is skipped.
 func parseLine(line string) (netip.Prefix, bool) {
+	line = strings.TrimPrefix(line, "\ufeff")
 	if i := strings.IndexAny(line, "#;"); i >= 0 {
 		line = line[:i]
 	}
 	fields := strings.FieldsFunc(line, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == ','
+		return unicode.IsSpace(r) || r == ','
 	})
 	if len(fields) == 0 {
 		return netip.Prefix{}, false
