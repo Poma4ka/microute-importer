@@ -19,6 +19,9 @@ const commentPrefix = "microute:"
 
 const batchSize = 500
 
+// progressInterval is how often progress of long additions is logged.
+const progressInterval = 10 * time.Second
+
 type RouterConfig struct {
 	Address  string
 	User     string
@@ -72,6 +75,14 @@ type plan struct {
 	Duplicates map[string]int // prefixes already claimed by an earlier list, by list name
 }
 
+func (p plan) updates() int {
+	n := 0
+	for _, u := range p.Update {
+		n += len(u.IDs)
+	}
+	return n
+}
+
 // Stats is the outcome for one list; Rejected counts commands refused by RouterOS.
 type Stats struct {
 	Added, Updated, Removed, Unchanged, Duplicates, Rejected int
@@ -93,6 +104,7 @@ func syncRouter(ctx context.Context, rc RouterConfig, results []ListResult) (map
 		return nil, err
 	}
 	defer c.Close()
+	slog.Info("connected to router", "address", rc.Address)
 
 	stats := make(map[string]*Stats)
 	propKeys := propKeys(results)
@@ -101,7 +113,12 @@ func syncRouter(ctx context.Context, rc RouterConfig, results []ListResult) (map
 		if err != nil {
 			return nil, fmt.Errorf("%s: read entries: %w", f.name, err)
 		}
-		if err := apply(c, f.menu, buildPlan(current, results, f.is6), stats); err != nil {
+		p := buildPlan(current, results, f.is6)
+		if n := p.updates(); len(p.Remove)+n+len(p.Add) > 0 {
+			slog.Info("applying changes", "family", f.name, "owned", len(current),
+				"remove", len(p.Remove), "update", n, "add", len(p.Add))
+		}
+		if err := apply(c, f, p, stats); err != nil {
 			return nil, fmt.Errorf("%s: %w", f.name, err)
 		}
 	}
@@ -269,7 +286,8 @@ func normalize(v string) string {
 
 // apply runs removals, updates and additions and accumulates stats by list name.
 // Commands refused by RouterOS are counted as rejected; connection errors abort.
-func apply(c *routeros.Client, menu string, p plan, stats map[string]*Stats) error {
+func apply(c *routeros.Client, f family, p plan, stats map[string]*Stats) error {
+	menu := f.menu
 	get := func(name string) *Stats {
 		if stats[name] == nil {
 			stats[name] = &Stats{}
@@ -316,7 +334,12 @@ func apply(c *routeros.Client, menu string, p plan, stats map[string]*Stats) err
 		}
 	}
 
-	for _, a := range p.Add {
+	lastLog := time.Now()
+	for i, a := range p.Add {
+		if time.Since(lastLog) >= progressInterval {
+			slog.Info("adding entries", "family", f.name, "done", i, "total", len(p.Add))
+			lastLog = time.Now()
+		}
 		st := get(a.List.Name)
 		args := append([]string{
 			menu + "/add",

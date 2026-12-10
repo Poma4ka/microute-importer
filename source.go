@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -21,23 +23,31 @@ type ListResult struct {
 	Err      error
 }
 
+// fetchLists downloads all lists in parallel and returns the results in config order.
 func fetchLists(ctx context.Context, lists []List) []ListResult {
-	results := make([]ListResult, 0, len(lists))
-	for _, l := range lists {
-		r := ListResult{List: l}
-		r.Prefixes, r.Err = collect(ctx, l)
-		results = append(results, r)
+	results := make([]ListResult, len(lists))
+	var wg sync.WaitGroup
+	for i, l := range lists {
+		wg.Go(func() {
+			results[i] = ListResult{List: l}
+			results[i].Prefixes, results[i].Err = collect(ctx, l)
+		})
 	}
+	wg.Wait()
 	return results
 }
 
 func collect(ctx context.Context, l List) ([]netip.Prefix, error) {
 	prefixes := append([]netip.Prefix(nil), l.static...)
 	if l.URL != "" {
+		start := time.Now()
 		fetched, err := download(ctx, l.URL)
+		elapsed := time.Since(start).Round(time.Millisecond).String()
 		if err != nil {
+			slog.Warn("list download failed", "name", l.Name, "duration", elapsed, "err", err)
 			return nil, err
 		}
+		slog.Info("list downloaded", "name", l.Name, "prefixes", len(fetched), "duration", elapsed)
 		n := len(prefixes)
 		for _, p := range fetched {
 			if l.allows(p) {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestParseLine(t *testing.T) {
@@ -68,6 +69,43 @@ func TestCollect(t *testing.T) {
 		if res != c.want {
 			t.Errorf("case %d: got %s (err %v), want %s", i, res, err, c.want)
 		}
+	}
+}
+
+func TestFetchListsHangingSource(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hang" {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, "1.2.3.0/24\n")
+	}))
+	defer srv.Close()
+
+	const timeout = 300 * time.Millisecond
+	saved := httpClient
+	httpClient = &http.Client{Timeout: timeout}
+	defer func() { httpClient = saved }()
+
+	var lists []List
+	for i, path := range []string{"/hang", "/ok", "/hang", "/hang"} {
+		lists = append(lists, List{Name: fmt.Sprint(i), URL: srv.URL + path, family: familyAll})
+	}
+	start := time.Now()
+	results := fetchLists(context.Background(), lists)
+	if elapsed := time.Since(start); elapsed > 2*timeout {
+		t.Errorf("took %s, hanging lists must be fetched in parallel", elapsed)
+	}
+	for i, r := range results {
+		if r.List.Name != fmt.Sprint(i) {
+			t.Errorf("result %d is list %s, want config order", i, r.List.Name)
+		}
+		if failed := r.Err != nil; failed != (lists[i].URL != srv.URL+"/ok") {
+			t.Errorf("list %d: err = %v", i, r.Err)
+		}
+	}
+	if fmt.Sprint(results[1].Prefixes) != "[1.2.3.0/24]" {
+		t.Errorf("ok list prefixes = %v", results[1].Prefixes)
 	}
 }
 
